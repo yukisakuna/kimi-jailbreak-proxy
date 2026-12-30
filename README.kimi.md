@@ -65,6 +65,10 @@ Fireworks の `kimi-k3p2-flash` は **`/completions`（raw text completion）** 
 
 ## 3. 使い方
 
+### Fireworks API を直接使う場合（AWM Gateway 以外）
+
+`upstream.base_url` を `https://api.fireworks.ai/inference/v1`、`upstream.api_key_env` を `FIREWORKS_API_KEY`、`model` を `accounts/fireworks/models/kimi-k3p2-flash`（先頭の `fireworks/` プレフィックス無し）に変更すれば、そのまま Fireworks 公式 API でも動作します（`kimi_xtml` モードは `{base_url}/completions` を呼びます）。
+
 ### 起動
 
 ```bash

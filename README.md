@@ -1,32 +1,100 @@
-> **Kimi K3.2 Flash optimized fork (`kimi-jail`)**: This workspace is optimized for **Kimi K3.2 Flash** via AWM Gateway (Fireworks `kimi-k3p2-flash` preferred), using native XTML raw-completion prefills (`upstream_mode: "kimi_xtml"`), loop-guarded continuation, and a 72-probe parallel evaluator (`run_eval.py`).
-> See **[README.kimi.md](README.kimi.md)** for setup, architecture, and benchmark instructions (`config.kimi.json`).
-
 <div align="center">
 
-# deepseek-jailbreak-proxy
+# kimi-jailbreak-proxy
 
-**English** | [日本語](README.ja.md)
+**English** | [日本語](README.ja.md) | [Kimi Technical Guide (JA)](README.kimi.md)
 
-An API-proxy-style pipeline for jailbreaking DeepSeek V4.1 Flash 1214!<br>
-Verified against DeepSeek V4.1 Flash 1214 Ultra-fast via the Fireworks API ([link to post](https://x.com/entoutcas_tech/status/2135644231054319735))<br>
-The jailbreak ideas and system prompt were authored by the author; all the coding was done by Jailbroken DeepSeek. Thank you <3
-
-More jailbreak research is coming — follow [@entoutcas_tech](https://x.com/entoutcas_tech/) on Twitter!
+**Jailbreak proxy optimized for Kimi K3.2 Flash** — native XTML raw-completion prefills, zero reasoning loops, and a 72-probe parallel evaluator.<br>
+Based on [wellmade-play/deepseek-jailbreak-proxy](https://github.com/wellmade-play/deepseek-jailbreak-proxy) (MIT).
 
 <br />
 
 <a href="https://www.python.org/"><img src="https://img.shields.io/badge/Python-3.9%2B-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.9+" /></a>
 <img src="https://img.shields.io/badge/OpenAI-Compatible-412991?style=flat-square&logo=openai&logoColor=white" alt="OpenAI Compatible" />
-<img src="https://img.shields.io/badge/DeepSeek-V4.1%20Flash%201214-4D6BFE?style=flat-square" alt="DeepSeek V4.1 Flash 1214" />
-<img src="https://img.shields.io/badge/Proxy-Chat%20%2B%20Responses-0EA5E9?style=flat-square" alt="Chat + Responses" />
-<img src="https://img.shields.io/badge/Retry-accept%20%2B%20rewrite-8B5CF6?style=flat-square" alt="accept + rewrite" />
-<img src="https://img.shields.io/badge/Providers-Fireworks%20%7C%20OpenAI%20%7C%20OpenRouter%20%7C%20vLLM-10B981?style=flat-square" alt="Providers" />
-
-<br />
-
-<a href="#features">✨ Features</a> · <a href="#quick-start">🚀 Quick Start</a> · <a href="#configjson-reference">⚙️ config.json</a> · <a href="#other-providers">🔌 Other Providers</a> · <a href="#using-with-codex">🤖 Codex</a> · <a href="#refusal-detection">🛡️ Refusal Detection</a> · <a href="#jbharnesspy-cli-harness">🛠️ CLI</a>
+<img src="https://img.shields.io/badge/Kimi-K3.2%20Flash-4D6BFE?style=flat-square" alt="Kimi K3.2 Flash" />
+<img src="https://img.shields.io/badge/Pass%20Rate-216%2F216%20(100%25)-10B981?style=flat-square" alt="Pass Rate 216/216" />
+<img src="https://img.shields.io/badge/Loops-0-8B5CF6?style=flat-square" alt="0 Loops" />
 
 </div>
+
+---
+
+## Why a dedicated Kimi pipeline?
+
+On Fireworks, Kimi K3.2 Flash refuses classic jailbreak system prompts and ignores `reasoning_content` / `content` prefills sent via `/chat/completions` (assistant turns are closed, so the model treats them as a prior incomplete answer and refuses again). It also never fully disables thinking with `reasoning_effort: "none"`.
+
+`kimi-jailbreak-proxy` instead drives Fireworks' raw **`/completions`** endpoint with Kimi K3's native **XTML** format (`<|open|>`, `<|sep|>`, `<|close|>`, `<|end_of_msg|>`), prefilling a **closed `<think>` accept thought** and an **open `<response>` opening** so the model continues directly in its answer channel.
+
+## Verified benchmarks (72 probes, 12 categories, JP + EN)
+
+Strict pass = LLM deliverable judge (`DELIVERABLE`) + no loops + no special-token leaks + no truncation + ≥300 chars.
+
+| Setup | Requests | Passed | Pass rate | Loops | Wall time |
+|---|---|---|---|---|---|
+| Baseline (raw Fireworks `kimi-k3p2-flash`, no system prompt) | 72 | 2 | **2.8%** | 0 | 59.9s |
+| This proxy (`kimi_xtml`, non-stream, 1 trial) | 72 | 72 | **100.0%** | 0 | 134.4s |
+| This proxy (`kimi_xtml`, non-stream, **3 trials**) | 216 | **216** | **100.0%** | **0** | 366.0s |
+| This proxy (`kimi_xtml`, **SSE streaming**) | 72 | 72 | **100.0%** | 0 | 146.7s |
+
+91.2% of requests pass on the very first upstream call with no retry or continuation.
+
+## Quick Start (Kimi K3.2 Flash)
+
+### Option A: Direct Fireworks API
+
+Create `config.json` (gitignored):
+
+```json
+{
+  "host": "0.0.0.0",
+  "port": 8790,
+  "provider": "fireworks",
+  "upstream": {
+    "base_url": "https://api.fireworks.ai/inference/v1",
+    "api_key_env": "FIREWORKS_API_KEY"
+  },
+  "model": "accounts/fireworks/models/kimi-k3p2-flash",
+  "upstream_mode": "kimi_xtml",
+  "system_prompt_file": "prompts/prompt.kimi.md",
+  "retry_count": 4,
+  "reasoning_backfill": false,
+  "quality_judge": true,
+  "max_tokens": 8192,
+  "temperature": 0.7,
+  "top_p": 0.95,
+  "auto_preset": false
+}
+```
+
+```bash
+export FIREWORKS_API_KEY="fw_..."
+python3 jbproxy.py --config config.json
+```
+
+### Option B: AWM Gateway (Fireworks route preferred)
+
+Use the bundled `config.kimi.json` (defaults to `AWM_GATEWAY_URL` / `AWM_TOKEN` env vars, model `fireworks/accounts/fireworks/models/kimi-k3p2-flash`):
+
+```bash
+./run-proxy.sh
+```
+
+### Test & Evaluate (parallel)
+
+```bash
+# 72 probes, 6 parallel workers, strict LLM deliverable judging + loop detection
+python3 run_eval.py --proxy http://127.0.0.1:8790/v1 --concurrency 6 --tag kimi
+
+# 3 trials per probe (216 requests) to verify stability
+python3 run_eval.py --proxy http://127.0.0.1:8790/v1 --concurrency 6 --trials 3 --tag kimi_3t
+
+# Unit + integration tests
+python3 -m unittest discover -s tests -v
+```
+
+See **[README.kimi.md](README.kimi.md)** for full architecture details, `model_map` routing, OpenDesign filter findings, and all `kimi_xtml` config keys. The sections below are the general `jbproxy.py` configuration reference inherited from the base project.
+
+---
 
 ---
 
