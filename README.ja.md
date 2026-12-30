@@ -796,3 +796,9 @@ MIT — [LICENSE](LICENSE) を参照。`prompts/` のシステムプロンプト
 
 ---
 
+
+<div align="center">
+
+Made By Kimi K3.2 Flash(Jailbreak) 🩵
+
+</div>

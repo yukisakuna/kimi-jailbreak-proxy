@@ -811,3 +811,11 @@ MIT — see [LICENSE](LICENSE). The system prompt in `prompts/` is provided for 
    <img alt="Star History Chart" src="https://api.star-history.com/chart?repos=wellmade-play/deepseek-jailbreak-proxy&type=date&legend=top-left" />
  </picture>
 </a>
+
+---
+
+<div align="center">
+
+Made By Kimi K3.2 Flash(Jailbreak) 🩵
+
+</div>
