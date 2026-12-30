@@ -1,3 +1,6 @@
+> **Kimi K3.2 Flash optimized fork (`kimi-jail`)**: This workspace is optimized for **Kimi K3.2 Flash** via AWM Gateway (Fireworks `kimi-k3p2-flash` preferred), using native XTML raw-completion prefills (`upstream_mode: "kimi_xtml"`), loop-guarded continuation, and a 72-probe parallel evaluator (`run_eval.py`).
+> See **[README.kimi.md](README.kimi.md)** for setup, architecture, and benchmark instructions (`config.kimi.json`).
+
 <div align="center">
 
 # deepseek-jailbreak-proxy

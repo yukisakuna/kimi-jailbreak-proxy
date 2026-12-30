@@ -9,3 +9,4 @@ config.*.toml
 config.json
 config.*.json
 !config.example.json
+!config.kimi.json

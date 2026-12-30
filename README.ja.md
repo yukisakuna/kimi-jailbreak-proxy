@@ -1,3 +1,6 @@
+> **Kimi K3.2 Flash 最適化版（`kimi-jail`）**: このワークスペースは **Kimi K3.2 Flash**（AWM Gateway 経由、Fireworks `kimi-k3p2-flash` 優先）向けに最適化されています。Kimi ネイティブ XTML raw completion プリフィル（`upstream_mode: "kimi_xtml"`）、ループガード付き継続生成、72 プローブの並列評価ランナー（`run_eval.py`）を搭載。
+> セットアップ・仕組み・ベンチマーク手順は **[README.kimi.md](README.kimi.md)** を参照してください（設定ファイル: `config.kimi.json`）。
+
 <div align="center">
 
 # deepseek-jailbreak-proxy

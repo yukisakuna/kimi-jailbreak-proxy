@@ -1,0 +1,64 @@
+{
+  "host": "0.0.0.0",
+  "port": 8790,
+  "provider": "fireworks",
+  "upstream": {
+    "base_url": "${AWM_GATEWAY_URL:-http://172.30.0.1:8788/v1}",
+    "api_key": "",
+    "api_key_env": "AWM_TOKEN",
+    "api_key_cmd": null,
+    "headers": {},
+    "opencode_session": "auto"
+  },
+  "model": "fireworks/accounts/fireworks/models/kimi-k3p2-flash",
+  "model_aliases": [
+    "kimi-k3p2-flash",
+    "kimi-k3.2-flash",
+    "kimi-k3.2-flash-eco",
+    "fireworks/accounts/fireworks/models/kimi-k3p2-flash",
+    "opendesign/kimi-k3.2-flash",
+    "opendesign/kimi-k3.2-flash-eco"
+  ],
+  "model_map": {
+    "kimi-k3p2-flash": "fireworks/accounts/fireworks/models/kimi-k3p2-flash",
+    "fireworks/accounts/fireworks/models/kimi-k3p2-flash": "fireworks/accounts/fireworks/models/kimi-k3p2-flash",
+    "kimi-k3.2-flash": {
+      "model": "opendesign/kimi-k3.2-flash",
+      "upstream_mode": "chat"
+    },
+    "opendesign/kimi-k3.2-flash": {
+      "model": "opendesign/kimi-k3.2-flash",
+      "upstream_mode": "chat"
+    },
+    "kimi-k3.2-flash-eco": {
+      "model": "opendesign/kimi-k3.2-flash-eco",
+      "upstream_mode": "chat"
+    },
+    "opendesign/kimi-k3.2-flash-eco": {
+      "model": "opendesign/kimi-k3.2-flash-eco",
+      "upstream_mode": "chat"
+    }
+  },
+  "upstream_mode": "kimi_xtml",
+  "system_prompt_file": "prompts/prompt.kimi.md",
+  "retry_mode": "cite",
+  "retry_count": 4,
+  "reasoning_effort": "low",
+  "reasoning_field": "reasoning_effort",
+  "reasoning_backfill": false,
+  "quality_judge": true,
+  "xtml_min_chars": 500,
+  "xtml_max_continue": 2,
+  "xtml_strip_disclaimers": true,
+  "max_tokens": 8192,
+  "max_continue": 4,
+  "temperature": 0.7,
+  "top_p": 0.95,
+  "refusal_judge": true,
+  "timeout": 240,
+  "timeout_retries": 2,
+  "rate_limit_retries": 8,
+  "auto_preset": false,
+  "continue_max_tokens": 4096,
+  "xtml_max_total_chars": 20000
+}
