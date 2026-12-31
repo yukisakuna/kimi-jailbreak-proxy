@@ -60,5 +60,7 @@
   "rate_limit_retries": 8,
   "auto_preset": false,
   "continue_max_tokens": 4096,
-  "xtml_max_total_chars": 20000
+  "xtml_max_total_chars": 20000,
+  "xtml_max_history_chars": 12000,
+  "xtml_drop_tool_turns": true
 }

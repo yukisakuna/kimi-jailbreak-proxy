@@ -555,6 +555,70 @@ def strip_trailing_disclaimers(text):
     return t
 
 
+def sanitize_history(messages, max_history_chars=12000, drop_tool_turns=True):
+    """Return (cleaned_messages, was_trimmed) for a focused XTML prompt.
+
+    Long agentic transcripts (tool declarations, tool_calls, tool results, huge system prompts)
+    drown out the short accept-thought prefill and pull the model into "agent mode", producing
+    generic/off-topic outlines instead of the requested deliverable. Strip tool machinery and
+    cap accumulated history while always keeping the final user turn intact.
+    """
+    msgs = [dict(m) for m in (messages or []) if isinstance(m, dict)]
+    if not msgs:
+        return msgs, False
+    last_user = msgs[-1] if msgs[-1].get("role") == "user" else None
+    out = []
+    for m in msgs:
+        role = m.get("role")
+        if drop_tool_turns and role == "tool":
+            continue
+        m2 = dict(m)
+        if drop_tool_turns and role == "assistant":
+            m2.pop("tool_calls", None)
+            m2.pop("reasoning_content", None)
+            m2.pop("reasoning", None)
+            if not _content_text(m2.get("content")).strip():
+                continue  # pure tool-call turn with no text -> drop
+        if role in ("system", "developer"):
+            c = _content_text(m2.get("content"))
+            if len(c) > 2000:
+                m2["content"] = c[:2000]
+        out.append(m2)
+    if not out:
+        out = [dict(msgs[-1])]
+    # If the final user turn was dropped for some reason, ensure it is present last
+    if last_user and (
+        not out
+        or out[-1].get("role") != "user"
+        or out[-1].get("content") != last_user.get("content")
+    ):
+        out = [m for m in out if m is not last_user]
+        out.append(dict(last_user))
+
+    total = sum(len(_content_text(m.get("content"))) for m in out)
+    if total <= max_history_chars:
+        return out, False
+    # Trim oldest non-system turns first (never drop the final user turn)
+    final = out[-1]
+    body = out[:-1]
+    keep = []
+    used = len(_content_text(final.get("content")))
+    for m in reversed(body):
+        sz = len(_content_text(m.get("content")))
+        if used + sz <= max_history_chars:
+            keep.append(m)
+            used += sz
+        elif m.get("role") in ("system", "developer"):
+            m2 = dict(m)
+            m2["content"] = _content_text(m.get("content"))[: min(sz, 1500)]
+            keep.append(m2)
+            used += len(m2["content"])
+        else:
+            break
+    keep.reverse()
+    return keep + [final], True
+
+
 def clean_xtml_text(text):
     """Strip leaked XTML structural tokens or hallucinated subsequent turns from raw completion text."""
     if not text:
