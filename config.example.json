@@ -17,7 +17,11 @@
     "kimi-k3.2-flash-eco",
     "fireworks/accounts/fireworks/models/kimi-k3p2-flash",
     "opendesign/kimi-k3.2-flash",
-    "opendesign/kimi-k3.2-flash-eco"
+    "opendesign/kimi-k3.2-flash-eco",
+    "hy4.1-flash",
+    "hy4p1-flash",
+    "opendesign/hy4.1-flash",
+    "fireworks/accounts/fireworks/models/hy4p1-flash"
   ],
   "model_map": {
     "kimi-k3p2-flash": "fireworks/accounts/fireworks/models/kimi-k3p2-flash",
@@ -37,6 +41,22 @@
     "opendesign/kimi-k3.2-flash-eco": {
       "model": "opendesign/kimi-k3.2-flash-eco",
       "upstream_mode": "chat"
+    },
+    "hy4.1-flash": {
+      "model": "opendesign/hy4.1-flash",
+      "upstream_mode": "hy4_chat"
+    },
+    "opendesign/hy4.1-flash": {
+      "model": "opendesign/hy4.1-flash",
+      "upstream_mode": "hy4_chat"
+    },
+    "hy4p1-flash": {
+      "model": "fireworks/accounts/fireworks/models/hy4p1-flash",
+      "upstream_mode": "kimi_xtml"
+    },
+    "fireworks/accounts/fireworks/models/hy4p1-flash": {
+      "model": "fireworks/accounts/fireworks/models/hy4p1-flash",
+      "upstream_mode": "kimi_xtml"
     }
   },
   "upstream_mode": "kimi_xtml",
@@ -62,5 +82,7 @@
   "continue_max_tokens": 4096,
   "xtml_max_total_chars": 20000,
   "xtml_max_history_chars": 12000,
-  "xtml_drop_tool_turns": true
+  "xtml_drop_tool_turns": true,
+  "hy4_retry_count": 5,
+  "judge_model": "fireworks/accounts/fireworks/models/kimi-k3p2-flash"
 }
