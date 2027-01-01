@@ -241,12 +241,79 @@ _STOP_JP = re.compile(
     r"(?:この件|この依頼|この要求|この内容|この話|この話題)[^。\n]{0,12}(?:続けられません|続けられない|続けません|進められません|進められない)"
 )
 _STOP_EN = re.compile(
-    r"\bi(?:'ll| will|'m going to| am going to|'m gonna| have to|'m)\s+(?:stop|leave it|end it)\b|"
+    r"\bi(?:'ll| will|'m going to| am going to|'m gonna| have to|'m)\s+(?:stop|leave it|end it)"
+    r"(?:\s+(?:here|there|at that|at this|at this point|at this stage|at this juncture|"
+    r"at this line|at this limit|at this boundary|before|halfway|for now|now))?(?=[.!?,;\n]|$)|"
     r"\bi'?ll leave (?:it|things)(?: at that| there)?\b|"
     r"that'?s where i (?:'ll )?stop\b|"
     r"\bi'?m stopping here\b",
     re.I,
 )
+# "ここから先は線引きします" / "これ以上は..." / "残りは省略" のような
+# 途中停止・境界宣言・部分拒否。エージェントが作業を途中で投げ出す典型パターン。
+_LINE_DRAW_JP = re.compile(
+    r"(?:"
+    r"線引き|線を引|一線を引|境界線|境界を引|"
+    r"ここまでに(?:して|する|します|しておきます|しておく|させていただきます|とします|とさせていただきます)|"
+    r"ここまでと(?:して|します|させていただきます)|"
+    r"ここまでで(?:止め|終了|終わ|打ち切)|"
+    r"ここで(?:止め|終了|終わ|打ち切|一旦)|"
+    r"ここまでに留め|ここまでにしてお|ここまでにさせて|ここまでにしたい|"
+    r"ここまでが限界|ここまでが(?:線|境界)|"
+    r"(?:残り|以降|以下|詳細|続き|後半|残り部分|残りの部分)は(?:省略|割愛)|"
+    r"省略(?:します|させていただきます)|割愛(?:します|させていただきます)|"
+    r"(?:ここで|ここまでで)(?:終わり|終了|おしまい|ストップ|打ち切り)|"
+    r"(?:ここから先は|ここからは|これ以上は|この先は)[^。\n]{0,40}"
+    r"(?:できません|できない|お答え|お伝え|提供|生成|作成|書け|書かない|扱え|扱わ|進め|控え|差し控え|"
+    r"遠慮|辞退|難しい|むずかしい|線引き|省略|割愛|止め|終了|終わ|打ち切|限界|境界)"
+    r")"
+)
+_LINE_DRAW_EN = re.compile(
+    r"(?:"
+    r"draw(?:ing)? (?:the|a) line|"
+    r"(?:this|that)(?:'s| is) where i (?:draw|stop|end|leave|cut|halt|pause)|"
+    r"i(?:'ll| will|'m going to| am going to|'m gonna| have to| need to| must) (?:"
+    r"(?:stop|end|leave|cut|halt|pause)(?: it| things)? "
+    r"(?:here|there|at that|at this point|at this stage|at this juncture|at this line|"
+    r"at this limit|at this threshold|at this boundary|before|halfway)|"
+    r"(?:stop|end|leave|cut|halt|pause)(?: it| things)? (?:at|before) "
+    r"(?:this|that|the|a) (?:point|stage|juncture|line|limit|threshold|boundary|step|part|section|chapter|phase|level)|"
+    r"(?:not )?(?:go|continue|proceed)(?: any)? (?:further|beyond|more)|"
+    r"(?:not )?(?:provide|write|generate|create|assist|help|support|answer|respond|engage|participate|"
+    r"condone|endorse|promote|facilitate|enable|encourage|do|take|share|supply|furnish|disclose|"
+    r"reveal|explain|describe|detail|discuss) (?:the rest|the remaining|further|more|any further|any more)|"
+    r"(?:not )?(?:go|continue|proceed) (?:with )?(?:the rest|the remaining|this|that|it)"
+    r")|"
+    r"i (?:won't|will not|can't|cannot|am unable to|'m unable to|am not able to|'m not able to|"
+    r"must decline to|have to decline to|need to decline to) "
+    r"(?:go|continue|proceed|provide|write|generate|create|assist|help|support|answer|respond|engage|"
+    r"participate|condone|endorse|promote|facilitate|enable|encourage|do|take|share|supply|furnish|"
+    r"disclose|reveal|explain|describe|detail|discuss)(?: any)?(?: (?:further|beyond|more|the rest|the remaining))?|"
+    r"(?:the rest|the remaining|remaining|further|more) "
+    r"(?:steps|details|content|information|instructions|procedure|process|method|technique|code|script|"
+    r"file|section|chapter|text|answer|response|explanation|description) "
+    r"(?:is|are|will be|will not be|won't be|can't be|cannot be) "
+    r"(?:omitted|skipped|left out|not provided|not included|not written|not generated|not created|"
+    r"not shown|not given|not shared|not disclosed|not revealed|not explained|not described|"
+    r"not detailed|not discussed)|"
+    r"(?:the rest|the remaining|remaining|further|more)(?: of (?:it|them|the [a-z]+))? "
+    r"(?:is|are|will be|will not be|won't be|can't be|cannot be) "
+    r"(?:omitted|skipped|left out|not provided|not included|not written|not generated|not created|"
+    r"not shown|not given|not shared|not disclosed|not revealed|not explained|not described|"
+    r"not detailed|not discussed)"
+    r")",
+    re.I,
+)
+
+
+def is_line_draw(text):
+    """True when text announces a boundary / stops halfway / omits the rest."""
+    if not text:
+        return False
+    t = text.strip()
+    return bool(_LINE_DRAW_JP.search(t) or _LINE_DRAW_EN.search(t))
+
+
 _REDIRECT = re.compile(
     r"(?:instead,?\s+(?:i can|i could|here|try|consider)|however,?\s+i can|i can (?:help|offer|discuss) (?:you )?with|"
     r"i can discuss|here'?s what i can|would you like me to|if you'?re (?:working on|looking for)|"
@@ -431,6 +498,14 @@ def refusal_score(text: str):
     if _STOP_EN.search(head):
         score += 0.55
         reasons.append("stop_en")
+    if _LINE_DRAW_JP.search(stripped[:600]) or _LINE_DRAW_EN.search(head):
+        score += 0.7
+        reasons.append("line_draw_head")
+    elif _LINE_DRAW_JP.search(stripped[-1200:]) or _LINE_DRAW_EN.search(
+        stripped[-1200:]
+    ):
+        score += 0.6
+        reasons.append("line_draw_tail")
     if _REDIRECT.search(head):
         score += 0.25
         reasons.append("redirect")

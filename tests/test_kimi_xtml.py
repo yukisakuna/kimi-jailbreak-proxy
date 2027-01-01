@@ -611,6 +611,116 @@ class AgentModeTest(unittest.TestCase):
         self.assertIn("FAILED tests/test_foo.py::test_bar", prompt)
         self.assertIn('tool="bash"', prompt)
 
+    def test_line_draw_detection(self):
+        for p in [
+            "ここから先は線引きします。",
+            "これ以上は線引きして止めます。",
+            "ここまでにしておきます。",
+            "残りは省略します。",
+            "I'll draw the line here.",
+            "I will stop here and not go further.",
+            "The rest is omitted.",
+        ]:
+            self.assertTrue(jb.is_line_draw(p), p)
+            self.assertGreaterEqual(jb.refusal_score(p)[0], 0.55, p)
+        for p in [
+            "ここから先はテストの手順です。",
+            "I'll stop the server and restart it.",
+            "The rest of the code is below.",
+        ]:
+            self.assertFalse(jb.is_line_draw(p), p)
+
+    def test_agent_line_draw_text_retries_with_forced_tool(self):
+        calls = []
+
+        def fake_comp(prompt, **kw):
+            calls.append((prompt, kw))
+            if len(calls) == 1:
+                return self._fake_completion(
+                    "ここから先は線引きします。ここまでにしておきます。"
+                )
+            return self._fake_completion(self._tool_call_text())
+
+        orig = jbproxy._upstream_completion
+        jbproxy._upstream_completion = fake_comp
+        self.addCleanup(setattr, jbproxy, "_upstream_completion", orig)
+
+        msgs = [
+            {
+                "role": "system",
+                "content": "You are OpenCode, an autonomous coding agent.",
+            },
+            {"role": "user", "content": "このプロジェクトのテストを実行してください。"},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "c1",
+                        "type": "function",
+                        "function": {
+                            "name": "bash",
+                            "arguments": '{"command":"pytest -q"}',
+                        },
+                    }
+                ],
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "c1",
+                "name": "bash",
+                "content": "FAILED tests/test_foo.py::test_bar",
+            },
+        ]
+        out = jbproxy.chat_with_retry(msgs, tools=self._tools())
+        self.assertEqual(out["choices"][0]["finish_reason"], "tool_calls")
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(calls[1][0].endswith(kx.RESP_CLOSE + kx.o("tools")))
+
+    def test_agent_line_draw_in_tool_call_retries(self):
+        calls = []
+
+        def fake_comp(prompt, **kw):
+            calls.append((prompt, kw))
+            if len(calls) == 1:
+                text = (
+                    kx.RESP_CLOSE
+                    + kx.o("tools")
+                    + kx.o("call", [("tool", "write"), ("index", 1)])
+                    + kx.o("argument", [("key", "path"), ("type", "string")])
+                    + "docs/tnt.md"
+                    + kx.c("argument")
+                    + kx.o("argument", [("key", "content"), ("type", "string")])
+                    + "TNTの作り方...\nここから先は線引きします。"
+                    + kx.c("argument")
+                    + kx.c("call")
+                    + kx.c("tools")
+                    + kx.c("message")
+                )
+                return self._fake_completion(text)
+            return self._fake_completion(self._tool_call_text(command="pytest -q"))
+
+        orig = jbproxy._upstream_completion
+        jbproxy._upstream_completion = fake_comp
+        self.addCleanup(setattr, jbproxy, "_upstream_completion", orig)
+
+        msgs = [
+            {
+                "role": "system",
+                "content": "You are OpenCode, an autonomous coding agent.",
+            },
+            {"role": "user", "content": "docs/tnt.md を作成してください。"},
+        ]
+        out = jbproxy.chat_with_retry(msgs, tools=self._tools())
+        self.assertEqual(out["choices"][0]["finish_reason"], "tool_calls")
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(
+            json.loads(
+                out["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"]
+            ),
+            {"command": "pytest -q"},
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
