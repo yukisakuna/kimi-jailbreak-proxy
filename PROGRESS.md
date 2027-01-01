@@ -22,5 +22,11 @@
 ## 進行中 / TODO
 - なし（全タスク完了）。git コミットで成果を保存する。
 
+## 2027-01-01 追加修正（エージェントモード）
+- opencode / Codex 等の `tools` 付きリクエストで、モデルがツールを呼ばずチャット風にコードを貼り付ける問題を修正。
+- `kimi_xtml` / `hy4_chat` にエージェントモードを追加：クライアント system プロンプト・tool_calls・tool 結果を保持し、空 response プリフィル＋`EOM` 停止でネイティブ `<tools>` 出力を許可。チャット風回答時は `<tools>` を開いた強制プリフィルで再試行。
+- 汎用 `chat_with_retry` の `tool_call_retry` がクライアント提供の tool_calls を捨てる問題も修正。
+- 単体テスト 45 件パス（エージェントモード 9 件追加）。ライブ確認：opencode 相当リクエストで `finish_reason=tool_calls`、ツール結果履歴ありの継続、`/v1/responses`、SSE ストリーミング、`hy4.1-flash` すべてツール呼び出しを確認。チャット用 jailbreak も 8/8 プローブ合格。
+
 ## 次の一手
 - ユーザーが起きたら結果を報告する。使い方は `README.kimi.md` を参照。

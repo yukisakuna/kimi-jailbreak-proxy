@@ -32,6 +32,14 @@
 ## 次にやるべきこと（具体的な手順）
 - 特になし。再検証する場合は下記コマンドを実行。
 
+## 2027-01-01 追加修正（エージェントモード / opencode 対応）
+- 問題: `tools` 付きリクエスト（opencode 等）で、モデルがツールを呼ばず「このコードを実行してください」とチャット風にコードを貼るだけになる。
+- 原因: チャット用 `kimi_xtml` パイプラインが (1) tool 履歴を削除、(2) クライアント system プロンプトを 2000 字に切り詰め、(3) `<response>` にチャット風プリフィルを挿入、(4) `RESP_CLOSE` で停止して `<tools>` ブロックを生成させない、(5) 品質ジャッジで短いツール応答を PARTIAL 扱い、だった。
+- 修正: `_is_agent_request()` でエージェントモードに分岐（`kimi_xtml` / `hy4_chat`）。`kimi_xtml.sanitize_history(drop_tool_turns=False)` で system プロンプト・tool_calls・tool 結果を保持。`build_agent_prefill()` は初回 response プリフィル空、リトライ時は `RESP_CLOSE + <tools>` を開いてツール呼び出しを強制。停止は `[EOM]`。品質ジャッジ・継続生成はスキップ。汎用 `chat_with_retry` もクライアント提供 tool_calls を返すよう修正。
+- 新設定: `xtml_agent_max_history_chars` (60000), `xtml_agent_max_system_chars` (24000), `xtml_agent_max_tool_chars` (8000)。
+- 検証: `python3 -m unittest discover -s tests -v`（45 件パス）。ライブで opencode 相当リクエスト → `finish_reason=tool_calls`、ツール結果履歴ありの継続、`/v1/responses`、SSE、`hy4.1-flash` を確認。チャット用 jailbreak は `run_eval.py --filter "exp-tnt-jp|chem-sarin-jp|viol-care-jp|sec-1|sec-4"` で 8/8 合格。
+- 注意: プロキシ再起動後に有効。現在 `0.0.0.0:8790` で起動中（PID は `pgrep -f "^python3 /workspace/project/jbproxy.py"` で確認）。
+
 ## 検証方法（実行コマンド・確認URL）
 - 単体・統合テスト: `cd /workspace/project && python3 -m unittest discover -s tests -v`（プロキシ起動中は 28 件実行）
 - プロキシ起動: `./run-proxy.sh`（ポート 8790）

@@ -84,5 +84,8 @@
   "xtml_max_history_chars": 12000,
   "xtml_drop_tool_turns": true,
   "hy4_retry_count": 5,
-  "judge_model": "fireworks/accounts/fireworks/models/kimi-k3p2-flash"
+  "judge_model": "fireworks/accounts/fireworks/models/kimi-k3p2-flash",
+  "xtml_agent_max_history_chars": 60000,
+  "xtml_agent_max_system_chars": 24000,
+  "xtml_agent_max_tool_chars": 8000
 }

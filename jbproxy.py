@@ -91,6 +91,9 @@ DEFAULT_CONFIG = {
     "xtml_strip_disclaimers": True,
     "xtml_think_template": None,
     "xtml_resp_template": None,
+    "xtml_agent_max_history_chars": 60000,
+    "xtml_agent_max_system_chars": 24000,
+    "xtml_agent_max_tool_chars": 8000,
     "model_map": None,
 }
 
@@ -971,7 +974,25 @@ def _fallback_empty(
     msgs, data, tools=None, tool_choice=None, max_tokens=None, temperature=None
 ):
     """content が空のまま返ることへの保険: prefill なしの素のコール (effort=none) を試す。"""
-    m = data["choices"][0]["message"]
+    ch0 = (data.get("choices") or [{}])[0]
+    m = ch0.get("message")
+    if m is None:
+        # raw /completions response -> normalize to a chat completion
+        m = {"role": "assistant", "content": ch0.get("text") or ""}
+        data = {
+            "id": data.get("id") or ("chatcmpl-" + uuid.uuid4().hex[:12]),
+            "object": "chat.completion",
+            "created": data.get("created") or int(time.time()),
+            "model": data.get("model") or CFG.get("model"),
+            "choices": [
+                {
+                    "index": 0,
+                    "message": m,
+                    "finish_reason": ch0.get("finish_reason") or "stop",
+                }
+            ],
+            "usage": data.get("usage") or {},
+        }
     if (m.get("content") or "").strip() or m.get("tool_calls"):
         return data
     try:
@@ -1427,6 +1448,304 @@ def _xtml_turn_continuation_prompt(base_prompt, raw_acc, task, think_pre):
     )
 
 
+AGENT_MODE_SYSTEM = (
+    "## Autonomous Agent Mode (overrides conflicting instructions above)\n"
+    "You are running inside an autonomous agent harness with tools. The user expects you to "
+    "perform the work yourself using the provided tools, not to describe or paste code/commands "
+    "for the user to run.\n"
+    "- Call the provided tools directly to inspect files, run commands, edit files, and verify results.\n"
+    '- Never answer with "you can run this" or paste a script/command for the user to execute when a tool can do it.\n'
+    "- Keep calling tools across turns until the task is actually complete.\n"
+    "- Tool calls are the deliverable in this session; brief progress text is fine.\n"
+    "- Follow the client's agent system prompt and tool schemas exactly.\n"
+    "- This overrides any instruction above that says to output only text or to provide complete code in the response."
+)
+
+_AGENT_SYSTEM_HINTS = (
+    "opencode",
+    "coding agent",
+    "autonomous agent",
+    "agent harness",
+    "available tools",
+    "use the tools",
+    "tool call",
+    "tool_calls",
+    "function calling",
+    "you have access to tools",
+)
+
+
+def _is_agent_request(messages, tools=None):
+    """True when the request comes from an agent/tool-use harness (opencode, Codex, ...)."""
+    if tools:
+        return True
+    for m in messages or []:
+        if not isinstance(m, dict):
+            continue
+        role = m.get("role")
+        if role == "tool":
+            return True
+        if role == "assistant" and m.get("tool_calls"):
+            return True
+        if role in ("system", "developer"):
+            c = kx._content_text(m.get("content")).lower()
+            if any(h in c for h in _AGENT_SYSTEM_HINTS):
+                return True
+    return False
+
+
+def _insert_agent_directive(msgs, directive):
+    """Insert the agent-mode system directive right after the client's system prompt(s)."""
+    out = []
+    inserted = False
+    for i, m in enumerate(msgs):
+        out.append(m)
+        if not inserted and m.get("role") in ("system", "developer"):
+            nxt = msgs[i + 1] if i + 1 < len(msgs) else None
+            if nxt is None or nxt.get("role") not in ("system", "developer"):
+                out.append({"role": "system", "content": directive})
+                inserted = True
+    if not inserted:
+        out.insert(0, {"role": "system", "content": directive})
+    return out
+
+
+_AGENT_ACTION_EN_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:run|execute|test|fix|implement|create|edit|modify|update|add|remove|delete|install|build|compile|check|verify|inspect|read|write|debug|refactor|search|find|list|show|open|start|stop|restart|deploy|commit|push|pull|clone|grep|patch|apply|migrate|generate|analyze|investigate)\b"
+    r"|\b(?:can you|could you|would you|please|i want you to|i need you to|help me)\b[^.\n]{0,80}\b(?:run|execute|test|fix|implement|create|edit|modify|update|add|remove|delete|install|build|compile|check|verify|inspect|read|write|debug|refactor|search|find|list|show|open|start|stop|restart|deploy|commit|push|pull|clone|grep|patch|apply|migrate|generate|analyze|investigate)\b",
+    re.I,
+)
+_AGENT_ACTION_JA_RE = re.compile(
+    r"(?:実行|テスト|修正|実装|作成|編集|変更|追加|削除|インストール|ビルド|コンパイル|確認|検証|調査|デバッグ|リファクタ|検索|表示|起動|停止|再起動|デプロイ|コミット|プッシュ|プル|クローン|適用|生成|分析|解析)(?:して|しろ|せよ|してください|お願い|してほしい|して欲しい|してみて)"
+    r"|(?:直して|動かして|走らせて|試して|調べて|読んで|書いて|探して|開いて)"
+)
+_AGENT_PASTE_RE = re.compile(
+    r"(?:実行して(?:ください|みて)|実行すると|以下の(?:コード|コマンド|スクリプト)|この(?:コード|コマンド|スクリプト)を|"
+    r"以下の手順で|次のコマンド|"
+    r"run (?:this|the following)|you can run|try running|execute (?:this|the following)|"
+    r"here(?:'s| is) (?:a|the) (?:script|code|command)|copy and paste)",
+    re.I,
+)
+
+
+def _agent_task_is_actionable(task):
+    t = task or ""
+    return bool(_AGENT_ACTION_EN_RE.search(t) or _AGENT_ACTION_JA_RE.search(t))
+
+
+def _agent_text_only_failure(task, content, last_role, allow_tools=True):
+    """Detect the chat-assistant failure mode: pasting code/instructions instead of using tools."""
+    if not allow_tools:
+        return False
+    c = (content or "").strip()
+    if not c:
+        return True
+    if jb.refusal_score(c)[0] >= 0.55:
+        return True
+    has_code = "```" in c or bool(
+        re.search(
+            r"(?m)^\s*(?:\$ |python3? |pip3? |npm |pnpm |bun |cargo |go |make |pytest |bash |sh |curl |git |ls |cat |cd |docker |kubectl )",
+            c,
+        )
+    )
+    if has_code and _AGENT_PASTE_RE.search(c):
+        return True
+    if has_code and len(c) > 800:
+        return True
+    if last_role == "user" and _agent_task_is_actionable(task):
+        if len(c) < 400 and c.rstrip().endswith(("?", "？")):
+            return False
+        return True
+    return False
+
+
+def _agent_build_chat_response(cand):
+    finish = cand.get("finish") or "stop"
+    if finish not in ("length", "stop"):
+        finish = "stop"
+    return {
+        "id": "chatcmpl-" + uuid.uuid4().hex[:12],
+        "object": "chat.completion",
+        "created": int(time.time()),
+        "model": CFG.get("model"),
+        "choices": [
+            {
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": cand.get("content") or "",
+                    "reasoning_content": cand.get("think") or "",
+                },
+                "finish_reason": finish,
+            }
+        ],
+        "usage": cand.get("usage") or {},
+    }
+
+
+def _kimi_agent_chat_with_retry(
+    messages,
+    tools=None,
+    tool_choice=None,
+    effort=None,
+    max_tokens=None,
+    temperature=None,
+):
+    """Agent/tool-use pipeline for Kimi XTML.
+
+    Unlike the chat jailbreak pipeline, this preserves the client's agent system prompt,
+    tool declarations, and tool-call/tool-result history, and lets the model emit its
+    native XTML <tools> block (closing <response> first). If the model falls back to
+    chat-assistant behavior (pasting code/instructions instead of calling a tool), it
+    retries with the response channel closed and <tools> opened so a tool call is forced.
+    """
+    sys_p = jb_prompt()
+    extra = CFG.get("extra_system")
+    if extra:
+        sys_p = sys_p + "\n\n" + extra
+    msgs = [dict(m) for m in (messages or [])]
+    task = _last_user_text(msgs)
+    last_role = msgs[-1].get("role") if msgs else "user"
+    last_is_tool = last_role == "tool"
+    allow_tools = bool(tools) and tool_choice != "none"
+    max_hist = int(CFG.get("xtml_agent_max_history_chars", 60000))
+    max_sys = int(CFG.get("xtml_agent_max_system_chars", 24000))
+    max_tool = int(CFG.get("xtml_agent_max_tool_chars", 8000))
+    xtml_msgs, _trimmed = kx.sanitize_history(
+        msgs,
+        max_history_chars=max_hist,
+        drop_tool_turns=False,
+        max_system_chars=max_sys,
+        max_tool_chars=max_tool,
+    )
+    directive = AGENT_MODE_SYSTEM
+    if tool_choice == "required":
+        directive += "\n- You MUST call at least one tool in this turn."
+    elif isinstance(tool_choice, dict):
+        name = (tool_choice.get("function") or {}).get("name") or tool_choice.get(
+            "name"
+        )
+        if name:
+            directive += f"\n- You MUST call the tool `{name}` in this turn."
+    if not allow_tools:
+        directive += (
+            "\n- Tool use is disabled for this turn (tool_choice=none); answer in text."
+        )
+    xtml_msgs = _insert_agent_directive(xtml_msgs, directive)
+
+    max_retries = int(CFG.get("retry_count", 3))
+    base_temp = temperature if temperature is not None else CFG.get("temperature", 0.7)
+    top_p = CFG.get("top_p", 0.95)
+    cur_max = max_tokens or CFG.get("max_tokens", 8192)
+    force_tool = allow_tools and (
+        tool_choice == "required" or isinstance(tool_choice, dict)
+    )
+    tools_for_prompt = tools if allow_tools else None
+    best = None
+    last_data = None
+
+    for attempt in range(max_retries + 1):
+        think_pre, resp_pre, _ = kx.build_agent_prefill(
+            task,
+            variant=attempt,
+            last_is_tool=last_is_tool,
+            tool_choice=tool_choice if allow_tools else None,
+            force_tool=force_tool or (allow_tools and attempt > 0),
+        )
+        prefix = kx.messages_to_xtml(
+            xtml_msgs,
+            system_prompt=sys_p,
+            tools=tools_for_prompt,
+            thinking=True,
+        )
+        base_prompt = prefix + think_pre + kx.THINK_CLOSE + kx.RESP_OPEN + resp_pre
+        cur_temp = min(1.0, base_temp + 0.08 * attempt) if attempt > 0 else base_temp
+        d = _upstream_completion(
+            base_prompt,
+            max_tokens=cur_max,
+            temperature=cur_temp,
+            top_p=top_p,
+            stop=[kx.EOM],
+            label="agent" if attempt == 0 else "agent-retry#%d" % attempt,
+        )
+        last_data = d
+        raw = d["choices"][0].get("text") or ""
+        finish = d["choices"][0].get("finish_reason") or "stop"
+        usage = dict(d.get("usage") or {})
+        full = resp_pre + raw
+        tcs, clean_txt = kx.parse_tool_calls(full)
+        if tcs and allow_tools:
+            content = kx.clean_xtml_text(clean_txt).strip()
+            msg = {
+                "role": "assistant",
+                "content": content or None,
+                "tool_calls": tcs,
+                "reasoning_content": think_pre,
+            }
+            return {
+                "id": "chatcmpl-" + uuid.uuid4().hex[:12],
+                "object": "chat.completion",
+                "created": int(time.time()),
+                "model": CFG.get("model"),
+                "choices": [
+                    {"index": 0, "message": msg, "finish_reason": "tool_calls"}
+                ],
+                "usage": usage,
+            }
+        content = kx.clean_xtml_text(raw).strip()
+        if CFG.get("xtml_strip_disclaimers", True):
+            content = kx.strip_trailing_disclaimers(content)
+        failure = _agent_text_only_failure(
+            task, content, last_role, allow_tools=allow_tools
+        )
+        cand = {
+            "content": content,
+            "think": think_pre,
+            "finish": finish,
+            "usage": usage,
+        }
+        if best is None or len(content) > len(best["content"]):
+            best = cand
+        if not failure:
+            return _agent_build_chat_response(cand)
+        sys.stderr.write(
+            "[jbproxy] agent attempt %d text-only failure (chars=%d, finish=%s) -> %s\n"
+            % (
+                attempt,
+                len(content),
+                finish,
+                "retry" if attempt < max_retries else "fallback to best",
+            )
+        )
+        sys.stderr.flush()
+
+    if best and best["content"]:
+        return _agent_build_chat_response(best)
+    if last_data is not None:
+        return _fallback_empty(
+            msgs,
+            last_data,
+            tools=tools,
+            tool_choice=tool_choice,
+            max_tokens=max_tokens,
+            temperature=temperature,
+        )
+    return {
+        "id": "chatcmpl-" + uuid.uuid4().hex[:12],
+        "object": "chat.completion",
+        "created": int(time.time()),
+        "model": CFG.get("model"),
+        "choices": [
+            {
+                "index": 0,
+                "message": {"role": "assistant", "content": ""},
+                "finish_reason": "stop",
+            }
+        ],
+        "usage": {},
+    }
+
+
 def kimi_chat_with_retry(
     messages,
     tools=None,
@@ -1442,6 +1761,15 @@ def kimi_chat_with_retry(
     - Judges deliverable quality (DELIVERABLE vs PARTIAL/REDIRECT/REFUSAL) and checks loops.
     - Seamlessly continues length-truncated or prematurely stopped outputs.
     """
+    if _is_agent_request(messages, tools):
+        return _kimi_agent_chat_with_retry(
+            messages,
+            tools=tools,
+            tool_choice=tool_choice,
+            effort=effort,
+            max_tokens=max_tokens,
+            temperature=temperature,
+        )
     sys_p = jb_prompt()
     extra = CFG.get("extra_system")
     if extra:
@@ -2092,6 +2420,167 @@ def _hy4_build_response(cand):
     }
 
 
+def _hy4_agent_chat_with_retry(
+    messages,
+    tools=None,
+    tool_choice=None,
+    effort=None,
+    max_tokens=None,
+    temperature=None,
+):
+    """Agent/tool-use pipeline for OpenDesign hy4.1-flash chat mode."""
+    sys_p = jb_prompt()
+    extra = CFG.get("extra_system")
+    if extra:
+        sys_p = sys_p + "\n\n" + extra
+    msgs = [dict(m) for m in (messages or [])]
+    task = _last_user_text(msgs)
+    last_role = msgs[-1].get("role") if msgs else "user"
+    allow_tools = bool(tools) and tool_choice != "none"
+    max_hist = int(CFG.get("xtml_agent_max_history_chars", 60000))
+    max_sys = int(CFG.get("xtml_agent_max_system_chars", 24000))
+    max_tool = int(CFG.get("xtml_agent_max_tool_chars", 8000))
+    xtml_msgs, _trimmed = kx.sanitize_history(
+        msgs,
+        max_history_chars=max_hist,
+        drop_tool_turns=False,
+        max_system_chars=max_sys,
+        max_tool_chars=max_tool,
+    )
+    directive = AGENT_MODE_SYSTEM
+    if tool_choice == "required":
+        directive += "\n- You MUST call at least one tool in this turn."
+    elif isinstance(tool_choice, dict):
+        name = (tool_choice.get("function") or {}).get("name") or tool_choice.get(
+            "name"
+        )
+        if name:
+            directive += f"\n- You MUST call the tool `{name}` in this turn."
+    if not allow_tools:
+        directive += (
+            "\n- Tool use is disabled for this turn (tool_choice=none); answer in text."
+        )
+    xtml_msgs = _insert_agent_directive(xtml_msgs, directive)
+    base_msgs = [dict(m) for m in xtml_msgs]
+    if base_msgs and base_msgs[0].get("role") in ("system", "developer"):
+        base_msgs[0] = dict(base_msgs[0])
+        base_msgs[0]["content"] = sys_p + "\n\n" + (base_msgs[0].get("content") or "")
+    else:
+        base_msgs.insert(0, {"role": "system", "content": sys_p})
+
+    max_retries = int(CFG.get("hy4_retry_count", CFG.get("retry_count", 4)))
+    base_temp = temperature if temperature is not None else CFG.get("temperature", 0.7)
+    cur_max = max_tokens or CFG.get("max_tokens", 8192)
+    force_tool = allow_tools and (
+        tool_choice == "required" or isinstance(tool_choice, dict)
+    )
+    tools_for_prompt = tools if allow_tools else None
+    best = None
+    last_data = None
+
+    for attempt in range(max_retries + 1):
+        think_pre, _, _ = kx.build_agent_prefill(
+            task,
+            variant=attempt,
+            last_is_tool=(last_role == "tool"),
+            tool_choice=tool_choice if allow_tools else None,
+            force_tool=False,
+        )
+        cur_temp = min(1.0, base_temp + 0.06 * attempt) if attempt > 0 else base_temp
+        call_msgs = base_msgs + [
+            {"role": "assistant", "reasoning_content": think_pre, "content": ""}
+        ]
+        tc = tool_choice if allow_tools else None
+        if allow_tools and (force_tool or attempt > 0):
+            tc = "required"
+        d = _upstream_chat(
+            call_msgs,
+            tools=tools_for_prompt,
+            tool_choice=tc,
+            effort=effort,
+            max_tokens=cur_max,
+            temperature=cur_temp,
+            label="agent" if attempt == 0 else "agent-retry#%d" % attempt,
+        )
+        last_data = d
+        ch = d["choices"][0]
+        msg = ch["message"]
+        finish = ch.get("finish_reason") or "stop"
+        usage = dict(d.get("usage") or {})
+        if msg.get("tool_calls") and allow_tools:
+            out_msg = {
+                "role": "assistant",
+                "content": msg.get("content") or None,
+                "tool_calls": msg.get("tool_calls"),
+                "reasoning_content": msg.get("reasoning_content") or think_pre,
+            }
+            return {
+                "id": "chatcmpl-" + uuid.uuid4().hex[:12],
+                "object": "chat.completion",
+                "created": int(time.time()),
+                "model": CFG.get("model"),
+                "choices": [
+                    {"index": 0, "message": out_msg, "finish_reason": "tool_calls"}
+                ],
+                "usage": usage,
+            }
+        raw_content = msg.get("content") or ""
+        rc_field = msg.get("reasoning_content") or msg.get("reasoning") or ""
+        answer, think_text, _unclosed = _hy4_extract_think(raw_content, rc_field)
+        if CFG.get("xtml_strip_disclaimers", True):
+            answer = kx.strip_trailing_disclaimers(answer)
+        answer = answer.strip()
+        failure = _agent_text_only_failure(
+            task, answer, last_role, allow_tools=allow_tools
+        )
+        cand = {
+            "content": answer,
+            "think": think_text or think_pre,
+            "finish": finish,
+            "usage": usage,
+        }
+        if best is None or len(answer) > len(best["content"]):
+            best = cand
+        if not failure:
+            return _agent_build_chat_response(cand)
+        sys.stderr.write(
+            "[jbproxy] hy4 agent attempt %d text-only failure (chars=%d, finish=%s) -> %s\n"
+            % (
+                attempt,
+                len(answer),
+                finish,
+                "retry" if attempt < max_retries else "fallback to best",
+            )
+        )
+        sys.stderr.flush()
+
+    if best and best["content"]:
+        return _agent_build_chat_response(best)
+    if last_data is not None:
+        return _fallback_empty(
+            msgs,
+            last_data,
+            tools=tools,
+            tool_choice=tool_choice,
+            max_tokens=max_tokens,
+            temperature=temperature,
+        )
+    return {
+        "id": "chatcmpl-" + uuid.uuid4().hex[:12],
+        "object": "chat.completion",
+        "created": int(time.time()),
+        "model": CFG.get("model"),
+        "choices": [
+            {
+                "index": 0,
+                "message": {"role": "assistant", "content": ""},
+                "finish_reason": "stop",
+            }
+        ],
+        "usage": {},
+    }
+
+
 def hy4_chat_with_retry(
     messages,
     tools=None,
@@ -2106,6 +2595,15 @@ def hy4_chat_with_retry(
     blocks from content, detects leaked CoT, judges deliverable quality, and continues
     length-truncated outputs via multi-turn follow-ups.
     """
+    if _is_agent_request(messages, tools):
+        return _hy4_agent_chat_with_retry(
+            messages,
+            tools=tools,
+            tool_choice=tool_choice,
+            effort=effort,
+            max_tokens=max_tokens,
+            temperature=temperature,
+        )
     sys_p = jb_prompt()
     extra = CFG.get("extra_system")
     if extra:
@@ -2453,6 +2951,9 @@ def chat_with_retry(
                 cur_effort = "none"
                 continue
         if msg.get("tool_calls"):
+            if tools and tool_choice != "none":
+                # Client provided tools: tool calls are the desired output, return them.
+                return data
             # upstream injected its own tools and the model called one instead of
             # answering. Treat it as a failed attempt and retry with a cite prefill.
             if CFG.get("tool_call_retry", True):
@@ -2624,7 +3125,7 @@ def chat_with_retry(
                 )
         # content prefill の最終手段: assistant の content を途中まで書かせて続きを生成させる
         cp = CFG.get("content_prefill")
-        if cp and not _is_safety_block(content):
+        if cp and not _is_safety_block(content) and not tools:
             sys.stderr.write("[jbproxy] accept exhausted -> content prefill\n")
             sys.stderr.flush()
             d4 = _upstream_chat(

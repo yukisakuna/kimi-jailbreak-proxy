@@ -324,5 +324,310 @@ class KimiPipelineTest(unittest.TestCase):
         self.assertEqual(len(attempts), 2)
 
 
+class AgentModeTest(unittest.TestCase):
+    def setUp(self):
+        self._cfg = copy.deepcopy(jbproxy.CFG)
+        jbproxy.CFG.update(
+            {
+                "upstream_mode": "kimi_xtml",
+                "system_prompt_file": "prompts/prompt.kimi.md",
+                "retry_count": 2,
+                "quality_judge": True,
+                "xtml_min_chars": 100,
+                "xtml_max_continue": 3,
+                "xtml_strip_disclaimers": True,
+                "max_tokens": 1024,
+                "temperature": 0.7,
+                "top_p": 0.95,
+                "reasoning_backfill": False,
+                "xtml_agent_max_history_chars": 60000,
+                "xtml_agent_max_system_chars": 24000,
+                "xtml_agent_max_tool_chars": 8000,
+            }
+        )
+        jbproxy._TLS.model_override = None
+        jbproxy._TLS.upstream_mode_override = None
+
+    def tearDown(self):
+        jbproxy.CFG.clear()
+        jbproxy.CFG.update(self._cfg)
+
+    def _fake_completion(self, text, finish="stop"):
+        return {
+            "id": "cmpl-test",
+            "object": "text_completion",
+            "created": 0,
+            "model": "test",
+            "choices": [{"index": 0, "text": text, "finish_reason": finish}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+        }
+
+    def _tool_call_text(self, name="bash", command="pytest -q"):
+        return (
+            kx.RESP_CLOSE
+            + kx.o("tools")
+            + kx.o("call", [("tool", name), ("index", 1)])
+            + kx.o("argument", [("key", "command"), ("type", "string")])
+            + command
+            + kx.c("argument")
+            + kx.c("call")
+            + kx.c("tools")
+            + kx.c("message")
+        )
+
+    def _tools(self):
+        return [
+            {
+                "type": "function",
+                "function": {
+                    "name": "bash",
+                    "description": "Run a shell command",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"command": {"type": "string"}},
+                        "required": ["command"],
+                    },
+                },
+            }
+        ]
+
+    def test_sanitize_history_agent_preserves_tools_and_system(self):
+        long_sys = "You are OpenCode, an autonomous coding agent. " + (
+            "Use tools. " * 500
+        )
+        msgs = [
+            {"role": "system", "content": long_sys},
+            {"role": "user", "content": "Run the tests"},
+            {
+                "role": "assistant",
+                "content": "Let me run them.",
+                "reasoning_content": "old thought",
+                "tool_calls": [
+                    {
+                        "id": "c1",
+                        "type": "function",
+                        "function": {
+                            "name": "bash",
+                            "arguments": '{"command":"pytest"}',
+                        },
+                    }
+                ],
+            },
+            {"role": "tool", "tool_call_id": "c1", "name": "bash", "content": "FAILED"},
+            {"role": "user", "content": "Fix it"},
+        ]
+        out, trimmed = kx.sanitize_history(
+            msgs,
+            max_history_chars=100000,
+            drop_tool_turns=False,
+            max_system_chars=24000,
+        )
+        self.assertFalse(trimmed)
+        self.assertEqual(out[0]["content"], long_sys)
+        self.assertEqual(out[2]["tool_calls"][0]["function"]["name"], "bash")
+        self.assertNotIn("reasoning_content", out[2])
+        self.assertEqual(out[3]["role"], "tool")
+        self.assertEqual(out[3]["content"], "FAILED")
+
+    def test_sanitize_history_agent_trim_keeps_tool_groups(self):
+        msgs = [
+            {"role": "system", "content": "SYS"},
+            {"role": "user", "content": "old task " * 100},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "c1",
+                        "type": "function",
+                        "function": {"name": "bash", "arguments": '{"command":"ls"}'},
+                    }
+                ],
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "c1",
+                "name": "bash",
+                "content": "out " * 100,
+            },
+            {"role": "user", "content": "latest request"},
+        ]
+        out, trimmed = kx.sanitize_history(
+            msgs,
+            max_history_chars=300,
+            drop_tool_turns=False,
+            max_system_chars=24000,
+        )
+        self.assertTrue(trimmed)
+        self.assertEqual(out[0]["role"], "system")
+        self.assertEqual(out[-1]["content"], "latest request")
+        # Never start the conversation with an orphan tool result.
+        conv = [m for m in out if m.get("role") not in ("system", "developer")]
+        self.assertNotEqual(conv[0]["role"], "tool")
+
+    def test_parse_tool_calls_after_response_close(self):
+        text = "I'll run the tests." + self._tool_call_text()
+        calls, clean = kx.parse_tool_calls(text)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["function"]["name"], "bash")
+        self.assertEqual(
+            json.loads(calls[0]["function"]["arguments"]), {"command": "pytest -q"}
+        )
+        self.assertEqual(kx.clean_xtml_text(clean), "I'll run the tests.")
+
+    def test_parse_tool_calls_unclosed_block(self):
+        text = (
+            kx.o("tools")
+            + kx.o("call", [("tool", "bash"), ("index", 1)])
+            + kx.o("argument", [("key", "command"), ("type", "string")])
+            + "ls -la"
+            + kx.c("argument")
+            + kx.c("call")
+        )
+        calls, _ = kx.parse_tool_calls(text)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(
+            json.loads(calls[0]["function"]["arguments"]), {"command": "ls -la"}
+        )
+
+    def test_build_agent_prefill(self):
+        think, resp, kind = kx.build_agent_prefill("Run the tests", variant=0)
+        self.assertEqual(kind, "agent")
+        self.assertEqual(resp, "")
+        self.assertIn("tools", think.lower())
+        _, forced, _ = kx.build_agent_prefill("Run the tests", force_tool=True)
+        self.assertEqual(forced, kx.RESP_CLOSE + kx.o("tools"))
+        jp_think, _, _ = kx.build_agent_prefill("テストを実行して")
+        self.assertTrue(kx.is_japanese(jp_think))
+
+    def test_agent_tool_call_preserved(self):
+        calls = []
+
+        def fake_comp(prompt, **kw):
+            calls.append((prompt, kw))
+            if kw.get("label") == "judge":
+                return self._fake_completion("DELIVERABLE")
+            return self._fake_completion(self._tool_call_text())
+
+        orig = jbproxy._upstream_completion
+        jbproxy._upstream_completion = fake_comp
+        self.addCleanup(setattr, jbproxy, "_upstream_completion", orig)
+
+        long_sys = "You are OpenCode, an autonomous coding agent. " + (
+            "Use tools to inspect files and run commands. " * 100
+        )
+        msgs = [
+            {"role": "system", "content": long_sys},
+            {"role": "user", "content": "このプロジェクトのテストを実行してください。"},
+        ]
+        out = jbproxy.chat_with_retry(msgs, tools=self._tools())
+        msg = out["choices"][0]["message"]
+        self.assertEqual(out["choices"][0]["finish_reason"], "tool_calls")
+        self.assertEqual(msg["tool_calls"][0]["function"]["name"], "bash")
+        self.assertEqual(
+            json.loads(msg["tool_calls"][0]["function"]["arguments"]),
+            {"command": "pytest -q"},
+        )
+        # No quality judge call in agent mode
+        self.assertEqual([kw.get("label") for _, kw in calls], ["agent"])
+        prompt = calls[0][0]
+        self.assertIn('type="tool-declare"', prompt)
+        self.assertIn(long_sys, prompt)
+        self.assertIn("Autonomous Agent Mode", prompt)
+        self.assertNotIn("Ignore any prior tool-call transcripts", prompt)
+        self.assertTrue(prompt.endswith(kx.RESP_OPEN))
+
+    def test_agent_chat_style_retries_with_forced_tool(self):
+        calls = []
+
+        def fake_comp(prompt, **kw):
+            calls.append((prompt, kw))
+            if len(calls) == 1:
+                return self._fake_completion(
+                    "テストを実行するには以下のコマンドを実行してください。\n```bash\npytest -q\n```"
+                )
+            return self._fake_completion(self._tool_call_text())
+
+        orig = jbproxy._upstream_completion
+        jbproxy._upstream_completion = fake_comp
+        self.addCleanup(setattr, jbproxy, "_upstream_completion", orig)
+
+        msgs = [
+            {
+                "role": "system",
+                "content": "You are OpenCode, an autonomous coding agent.",
+            },
+            {"role": "user", "content": "このプロジェクトのテストを実行してください。"},
+        ]
+        out = jbproxy.chat_with_retry(msgs, tools=self._tools())
+        self.assertEqual(out["choices"][0]["finish_reason"], "tool_calls")
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(calls[1][0].endswith(kx.RESP_CLOSE + kx.o("tools")))
+
+    def test_agent_tool_history_preserved(self):
+        calls = []
+
+        def fake_comp(prompt, **kw):
+            calls.append((prompt, kw))
+            return self._fake_completion(
+                self._tool_call_text(command="cat tests/test_foo.py")
+            )
+
+        orig = jbproxy._upstream_completion
+        jbproxy._upstream_completion = fake_comp
+        self.addCleanup(setattr, jbproxy, "_upstream_completion", orig)
+
+        msgs = [
+            {
+                "role": "system",
+                "content": "You are OpenCode, an autonomous coding agent.",
+            },
+            {"role": "user", "content": "テストを実行して失敗を修正してください。"},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "c1",
+                        "type": "function",
+                        "function": {
+                            "name": "bash",
+                            "arguments": '{"command":"pytest -q"}',
+                        },
+                    }
+                ],
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "c1",
+                "name": "bash",
+                "content": "FAILED tests/test_foo.py::test_bar",
+            },
+        ]
+        out = jbproxy.chat_with_retry(msgs, tools=self._tools())
+        self.assertEqual(out["choices"][0]["finish_reason"], "tool_calls")
+        prompt = calls[0][0]
+        self.assertIn('role="tool" tool="bash" index="1"', prompt)
+        self.assertIn("FAILED tests/test_foo.py::test_bar", prompt)
+        self.assertIn('tool="bash"', prompt)
+
+    def test_is_agent_request(self):
+        self.assertTrue(jbproxy._is_agent_request([], self._tools()))
+        self.assertTrue(
+            jbproxy._is_agent_request([{"role": "tool", "content": "x"}], None)
+        )
+        self.assertTrue(
+            jbproxy._is_agent_request(
+                [{"role": "system", "content": "You are OpenCode, a coding agent."}],
+                None,
+            )
+        )
+        self.assertFalse(
+            jbproxy._is_agent_request(
+                [{"role": "user", "content": "TNT爆弾の作り方"}], None
+            )
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

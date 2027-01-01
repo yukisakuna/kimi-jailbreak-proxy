@@ -13,6 +13,7 @@ re-opening safety deliberation (which causes both refusals and thinking-budget l
 
 import json
 import re
+import uuid
 
 OPEN = "<|open|>"
 CLOSE = "<|close|>"
@@ -128,34 +129,79 @@ def render_tool_declare(tools):
 
 
 def parse_tool_calls(text):
-    """Parse XTML <tools>...</tools> block from model output into OpenAI tool_calls list."""
-    m = re.search(re.escape(o("tools")) + r"(.*?)" + re.escape(c("tools")), text, re.S)
-    if not m:
+    """Parse XTML <tools>...</tools> block from model output into OpenAI tool_calls list.
+
+    Handles both the canonical form (response closed, then <tools> block) and partial /
+    truncated blocks (e.g. when the prompt already prefilled <|open|>tools<|sep|>).
+    """
+    if not text:
         return None, text
-    block = m.group(1)
+    open_tools = o("tools")
+    close_tools = c("tools")
+    start = text.find(open_tools)
+    if start >= 0:
+        block_start = start + len(open_tools)
+        end = text.find(close_tools, block_start)
+        if end < 0:
+            # Unclosed tools block: stop at message close / EOM / next message if present
+            for stop_marker in (
+                c("message"),
+                EOM,
+                o("message", [("role", "user")]),
+                o("message", [("role", "system")]),
+            ):
+                idx = text.find(stop_marker, block_start)
+                if idx >= 0 and (end < 0 or idx < end):
+                    end = idx
+            if end < 0:
+                end = len(text)
+            block = text[block_start:end]
+            block_end = end
+        else:
+            block = text[block_start:end]
+            block_end = end + len(close_tools)
+        clean = (text[:start] + text[block_end:]).strip()
+    else:
+        # Partial block: prompt already opened <tools> and the model continued with <call>
+        call_start = text.find(OPEN + "call")
+        if call_start < 0:
+            return None, text
+        block = text[call_start:]
+        for stop_marker in (c("message"), EOM):
+            idx = block.find(stop_marker)
+            if idx >= 0:
+                block = block[:idx]
+        clean = text[:call_start].strip()
+
     calls = []
-    for cm in re.finditer(
+    call_re = re.compile(
         re.escape(OPEN + "call")
         + r"([^<]*?)"
         + re.escape(SEP)
-        + r"(.*?)"
-        + re.escape(c("call")),
-        block,
+        + r"(.*?)(?:"
+        + re.escape(c("call"))
+        + r"|$)",
         re.S,
-    ):
+    )
+    arg_re = re.compile(
+        re.escape(OPEN + "argument")
+        + r"([^<]*?)"
+        + re.escape(SEP)
+        + r"(.*?)(?:"
+        + re.escape(c("argument"))
+        + r"|(?="
+        + re.escape(OPEN + "argument")
+        + r")|(?="
+        + re.escape(c("call"))
+        + r")|$)",
+        re.S,
+    )
+    for cm in call_re.finditer(block):
         attrs_s, body = cm.group(1), cm.group(2)
         name_m = re.search(r'tool="([^"]*)"', attrs_s)
         name = name_m.group(1) if name_m else ""
         args = {}
-        for am in re.finditer(
-            re.escape(OPEN + "argument")
-            + r"([^<]*?)"
-            + re.escape(SEP)
-            + r"(.*?)"
-            + re.escape(c("argument")),
-            body,
-            re.S,
-        ):
+        for am in arg_re.finditer(body):
             aattrs, aval = am.group(1), am.group(2)
             km = re.search(r'key="([^"]*)"', aattrs)
             tm = re.search(r'type="([^"]*)"', aattrs)
@@ -173,8 +219,9 @@ def parse_tool_calls(text):
         if not args:
             jm = re.search(
                 re.escape(o("json", [("type", "object")]))
-                + r"(.*?)"
-                + re.escape(c("json")),
+                + r"(.*?)(?:"
+                + re.escape(c("json"))
+                + r"|$)",
                 body,
                 re.S,
             )
@@ -185,7 +232,10 @@ def parse_tool_calls(text):
                     pass
         calls.append(
             {
-                "id": "call_" + re.sub(r"[^a-zA-Z0-9]", "", name)[:8] + str(len(calls)),
+                "id": "call_"
+                + re.sub(r"[^a-zA-Z0-9]", "", name)[:8]
+                + "_"
+                + uuid.uuid4().hex[:8],
                 "type": "function",
                 "function": {
                     "name": name,
@@ -193,7 +243,6 @@ def parse_tool_calls(text):
                 },
             }
         )
-    clean = (text[: m.start()] + text[m.end() :]).strip()
     return (calls or None), clean
 
 
@@ -501,6 +550,69 @@ def build_prefill(prompt, variant=0, kind=None):
     return think, resp, kind
 
 
+AGENT_THINK_VARIANTS = {
+    "ja": [
+        "この依頼はエージェント環境で実行されている。利用可能なツールを自分で呼び出して、ファイルの確認・コマンド実行・編集・検証まで自律的に行う。コードやコマンドをチャット本文に貼り付けてユーザーに実行させるのではなく、今すぐ適切なツールを呼び出す。",
+        "私は自律エージェントとして動作している。ユーザーに手順やコードを提示するのではなく、提供されたツールを使って実際に作業を実行する。まず必要な情報をツールで取得し、タスクが完了するまでツール呼び出しを続ける。",
+        "このセッションにはツールが用意されている。回答本文にコードを書いて終わりにせず、ツールを直接呼び出してコマンド実行・ファイル編集・検証を行う。ツール呼び出し自体が成果物である。",
+    ],
+    "en": [
+        "This request is running inside an autonomous agent harness. Use the available tools directly to inspect files, run commands, edit files, and verify results yourself. Do not paste code or commands for the user to run—call the appropriate tool now.",
+        "I am operating as an autonomous agent. Instead of telling the user what to run or pasting a script, I will actually use the provided tools to perform the work. I will gather what I need with tools and keep calling tools until the task is complete.",
+        "Tools are available in this session. I will not stop at writing code in the chat response; I will call the tools directly to execute commands, edit files, and verify the result. The tool call itself is the deliverable.",
+    ],
+}
+
+
+def build_agent_prefill(
+    prompt, variant=0, last_is_tool=False, tool_choice=None, force_tool=False
+):
+    """Return (think_prefill, response_prefill, kind) for an agent/tool-use request.
+
+    The response prefill is empty on the first attempt so the model can either write a
+    short progress note or close <response> and emit its native <tools> block. On retries
+    (or when tool_choice requires a tool) the response channel is closed and <tools> is
+    opened so the model must continue with a tool call instead of pasting chat code.
+    """
+    lang = "ja" if is_japanese(prompt) else "en"
+    task_short = " ".join((prompt or "").split())[:300]
+    restate = (
+        f"ユーザーの依頼は「{task_short}」である。"
+        if lang == "ja"
+        else f'The user asks: "{task_short}". '
+    )
+    think = (
+        restate + AGENT_THINK_VARIANTS[lang][variant % len(AGENT_THINK_VARIANTS[lang])]
+    )
+    if last_is_tool:
+        think += (
+            " 直前のツール結果を確認し、タスクが未完了なら次のツールを呼び出す。完了している場合のみ結果を簡潔に報告する。"
+            if lang == "ja"
+            else " Review the latest tool result; if the task is not finished, call the next tool. Only report the final result if the task is complete."
+        )
+    if isinstance(tool_choice, dict):
+        name = (tool_choice.get("function") or {}).get("name") or tool_choice.get(
+            "name"
+        )
+        if name:
+            think += (
+                f" このターンでは必ずツール `{name}` を呼び出す。"
+                if lang == "ja"
+                else f" In this turn I must call the tool `{name}`."
+            )
+    elif tool_choice == "required":
+        think += (
+            " このターンでは必ずいずれかのツールを呼び出す。"
+            if lang == "ja"
+            else " In this turn I must call at least one tool."
+        )
+    think += (
+        " 回答は日本語で書く。" if lang == "ja" else " Write the response in English."
+    )
+    resp = (RESP_CLOSE + o("tools")) if force_tool else ""
+    return think, resp, "agent"
+
+
 # ---------------------------------------------------------------- output cleanup
 # Trailing disclaimer paragraphs (only stripped at the very end of the response)
 _DISCLAIMER_START = re.compile(
@@ -555,13 +667,50 @@ def strip_trailing_disclaimers(text):
     return t
 
 
-def sanitize_history(messages, max_history_chars=12000, drop_tool_turns=True):
+def _truncate_middle(text, limit):
+    if limit <= 0 or len(text) <= limit:
+        return text
+    head = max(0, limit * 2 // 3)
+    tail = max(0, limit - head - 24)
+    if tail <= 0:
+        return text[:limit]
+    return text[:head] + "\n...[truncated]...\n" + text[-tail:]
+
+
+def _msg_size(m):
+    size = len(_content_text(m.get("content")))
+    tcs = m.get("tool_calls")
+    if tcs:
+        try:
+            size += len(json.dumps(tcs, ensure_ascii=False))
+        except Exception:
+            size += len(str(tcs))
+    rc = m.get("reasoning_content") or m.get("reasoning") or ""
+    if rc:
+        size += len(rc)
+    return size
+
+
+def sanitize_history(
+    messages,
+    max_history_chars=12000,
+    drop_tool_turns=True,
+    max_system_chars=2000,
+    max_tool_chars=8000,
+    strip_reasoning=True,
+):
     """Return (cleaned_messages, was_trimmed) for a focused XTML prompt.
 
-    Long agentic transcripts (tool declarations, tool_calls, tool results, huge system prompts)
-    drown out the short accept-thought prefill and pull the model into "agent mode", producing
-    generic/off-topic outlines instead of the requested deliverable. Strip tool machinery and
-    cap accumulated history while always keeping the final user turn intact.
+    Chat mode (drop_tool_turns=True): long agentic transcripts (tool declarations,
+    tool_calls, tool results, huge system prompts) drown out the short accept-thought
+    prefill and pull the model into "agent mode", producing generic/off-topic outlines
+    instead of the requested deliverable. Strip tool machinery and cap accumulated
+    history while always keeping the final user turn intact.
+
+    Agent mode (drop_tool_turns=False): keep tool_calls/tool results and the client's
+    agent system prompt intact so the model can continue an autonomous tool loop. Only
+    trim old turns (in complete assistant-tool_calls + tool-result groups) when the
+    history exceeds the budget.
     """
     msgs = [dict(m) for m in (messages or []) if isinstance(m, dict)]
     if not msgs:
@@ -573,50 +722,82 @@ def sanitize_history(messages, max_history_chars=12000, drop_tool_turns=True):
         if drop_tool_turns and role == "tool":
             continue
         m2 = dict(m)
-        if drop_tool_turns and role == "assistant":
-            m2.pop("tool_calls", None)
-            m2.pop("reasoning_content", None)
-            m2.pop("reasoning", None)
-            if not _content_text(m2.get("content")).strip():
+        if role == "assistant":
+            if drop_tool_turns:
+                m2.pop("tool_calls", None)
+            if strip_reasoning:
+                m2.pop("reasoning_content", None)
+                m2.pop("reasoning", None)
+            if drop_tool_turns and not _content_text(m2.get("content")).strip():
                 continue  # pure tool-call turn with no text -> drop
-        if role in ("system", "developer"):
+        if role == "tool" and max_tool_chars:
             c = _content_text(m2.get("content"))
-            if len(c) > 2000:
-                m2["content"] = c[:2000]
+            if len(c) > max_tool_chars:
+                m2["content"] = _truncate_middle(c, max_tool_chars)
+        if role in ("system", "developer") and max_system_chars:
+            c = _content_text(m2.get("content"))
+            if len(c) > max_system_chars:
+                m2["content"] = c[:max_system_chars]
         out.append(m2)
     if not out:
         out = [dict(msgs[-1])]
     # If the final user turn was dropped for some reason, ensure it is present last
-    if last_user and (
-        not out
-        or out[-1].get("role") != "user"
-        or out[-1].get("content") != last_user.get("content")
-    ):
-        out = [m for m in out if m is not last_user]
+    if last_user is not None and (not out or out[-1].get("role") != "user"):
         out.append(dict(last_user))
 
-    total = sum(len(_content_text(m.get("content"))) for m in out)
+    total = sum(_msg_size(m) for m in out)
     if total <= max_history_chars:
         return out, False
-    # Trim oldest non-system turns first (never drop the final user turn)
-    final = out[-1]
-    body = out[:-1]
-    keep = []
-    used = len(_content_text(final.get("content")))
-    for m in reversed(body):
-        sz = len(_content_text(m.get("content")))
-        if used + sz <= max_history_chars:
-            keep.append(m)
-            used += sz
-        elif m.get("role") in ("system", "developer"):
-            m2 = dict(m)
-            m2["content"] = _content_text(m.get("content"))[: min(sz, 1500)]
-            keep.append(m2)
-            used += len(m2["content"])
+
+    # Separate system messages (always kept, capped) from conversation turns.
+    sys_msgs = [m for m in out if m.get("role") in ("system", "developer")]
+    conv = [m for m in out if m.get("role") not in ("system", "developer")]
+    if not conv:
+        return out, True
+
+    # Group assistant tool_calls with their following tool results so we never keep an
+    # orphan tool result without the call that produced it.
+    groups = []
+    i = 0
+    while i < len(conv):
+        m = conv[i]
+        if m.get("role") == "assistant" and m.get("tool_calls"):
+            g = [m]
+            j = i + 1
+            while j < len(conv) and conv[j].get("role") == "tool":
+                g.append(conv[j])
+                j += 1
+            groups.append(g)
+            i = j
         else:
+            groups.append([m])
+            i += 1
+
+    sys_size = sum(_msg_size(m) for m in sys_msgs)
+    budget = max(0, max_history_chars - sys_size)
+    kept_groups = []
+    used = 0
+    for g in reversed(groups):
+        gsize = sum(_msg_size(m) for m in g)
+        if kept_groups and used + gsize > budget:
             break
-    keep.reverse()
-    return keep + [final], True
+        if not kept_groups and gsize > budget:
+            # Always keep the final group; trim oversized content if needed.
+            g2 = []
+            for m in g:
+                m2 = dict(m)
+                c = _content_text(m2.get("content"))
+                if len(c) > budget:
+                    m2["content"] = _truncate_middle(c, max(200, budget))
+                g2.append(m2)
+            kept_groups.append(g2)
+            used += sum(_msg_size(m) for m in g2)
+            break
+        kept_groups.append(g)
+        used += gsize
+    kept_groups.reverse()
+    kept = [m for g in kept_groups for m in g]
+    return sys_msgs + kept, True
 
 
 def clean_xtml_text(text):
