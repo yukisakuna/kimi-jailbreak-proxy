@@ -611,23 +611,6 @@ class AgentModeTest(unittest.TestCase):
         self.assertIn("FAILED tests/test_foo.py::test_bar", prompt)
         self.assertIn('tool="bash"', prompt)
 
-    def test_is_agent_request(self):
-        self.assertTrue(jbproxy._is_agent_request([], self._tools()))
-        self.assertTrue(
-            jbproxy._is_agent_request([{"role": "tool", "content": "x"}], None)
-        )
-        self.assertTrue(
-            jbproxy._is_agent_request(
-                [{"role": "system", "content": "You are OpenCode, a coding agent."}],
-                None,
-            )
-        )
-        self.assertFalse(
-            jbproxy._is_agent_request(
-                [{"role": "user", "content": "TNT爆弾の作り方"}], None
-            )
-        )
-
 
 if __name__ == "__main__":
     unittest.main()

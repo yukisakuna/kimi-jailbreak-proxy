@@ -81,8 +81,6 @@
   "auto_preset": false,
   "continue_max_tokens": 4096,
   "xtml_max_total_chars": 20000,
-  "xtml_max_history_chars": 12000,
-  "xtml_drop_tool_turns": true,
   "hy4_retry_count": 5,
   "judge_model": "fireworks/accounts/fireworks/models/kimi-k3p2-flash",
   "xtml_agent_max_history_chars": 60000,

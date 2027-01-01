@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for the hy4_chat mode (OpenDesign hy4.1-flash chat-mode pipeline)."""
+"""Unit tests for the hy4_chat pipeline (OpenDesign hy4.1-flash)."""
 
 import copy
 import json
